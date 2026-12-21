@@ -1,0 +1,55 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Declarative Automation Bundle — TravelCo Travel & Hospitality Pipeline
+# TET exam · Rahul Patel · CE/2026/07/1390
+#
+# One ELT job: ingest_bronze → silver_transform → dq_gate → scd1_customer
+#              → gold_build (see resources/travelco_elt_pipeline.job.yml).
+# All environment-specific values are bundle variables (never hardcoded);
+# the single `dev` target uses development mode (job names prefixed per user).
+# ─────────────────────────────────────────────────────────────────────────────
+bundle:
+  name: tet-ce-2026-07-1390
+
+include:
+  - resources/*.yml
+
+# ── Bundle variables — every job parameter is parameterized ──────────────────
+variables:
+  catalog:
+    description: Unity Catalog containing landing/bronze/silver/gold/ops schemas
+    default: dev
+  env:
+    description: Environment name (dev / test / prod)
+    default: dev
+  batch_id:
+    description: >-
+      Ingestion batch id. Empty (default) = notebook 02 auto-generates a new
+      batch and the downstream notebooks resolve the latest batch.
+    default: ""
+  as_of_date:
+    description: Business as-of date (yyyy-MM-dd)
+    default: "2026-12-21"
+  dq_reject_threshold_pct:
+    description: >-
+      Maximum allowed per-table reject rate (%) in ops.dq_summary; dq_gate
+      fails the job when any silver table exceeds it.
+    default: "20"
+  simulate_failure:
+    description: >-
+      When "true", silver_transform raises immediately (simulated failure) —
+      downstream tasks are blocked and gold tables stay untouched.
+    default: "false"
+  source_volume_path:
+    description: >-
+      Landing volume folder holding the 15 structured source CSVs
+      (matches notebook 02's widget default)
+    default: /Volumes/dev/landing/source_files/structured
+  source_system:
+    description: Source-system label stamped on bronze rows
+    default: travelco_core
+
+# ── Targets ────────────────────────────────────────────────────────────────────
+targets:
+  dev:
+    default: true
+    mode: development

@@ -1,0 +1,86 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# TravelCo ELT pipeline — one Databricks Job (TET exam · CE/2026/07/1390)
+#
+# Sequential chain (exact):
+#   ingest_bronze → silver_transform → dq_gate → scd1_customer → gold_build
+#
+# • 6 job parameters (all bundle variables, nothing hardcoded)
+# • timeout_seconds on EVERY task; max_retries: 1 on ingest_bronze
+# • Job-level parameters flow to any notebook widget with a matching name;
+#   task-level base_parameters cover only widgets outside the 6 parameters
+#   (source_volume_path/source_system on ingest_bronze, change_batch_id on
+#   scd1_customer).
+# ─────────────────────────────────────────────────────────────────────────────
+resources:
+  jobs:
+    travelco_elt_pipeline:
+      name: travelco_elt_pipeline_${var.env}
+
+      # Nightly 02:00 IST — read-only schedule, no data touched by it alone
+      schedule:
+        quartz_cron_expression: "0 0 2 * * ?"
+        timezone_id: Asia/Kolkata
+        pause_status: UNPAUSED
+
+      # ── Job parameters (inherited by matching notebook widgets) ───────────
+      parameters:
+        - name: catalog
+          default: ${var.catalog}
+        - name: env
+          default: ${var.env}
+        - name: batch_id
+          default: ${var.batch_id}
+        - name: as_of_date
+          default: ${var.as_of_date}
+        - name: dq_reject_threshold_pct
+          default: ${var.dq_reject_threshold_pct}
+        - name: simulate_failure
+          default: ${var.simulate_failure}
+
+      tasks:
+        # 1) Bronze ingestion — reads the landing volume, writes dev.bronze.*
+        - task_key: ingest_bronze
+          notebook_task:
+            notebook_path: ../notebooks/02_bronze_ingestion.ipynb
+            base_parameters:
+              source_volume_path: ${var.source_volume_path}
+              source_system: ${var.source_system}
+          timeout_seconds: 1800
+          max_retries: 1
+          min_retry_interval_millis: 120000
+
+        # 2) Silver transform + strict DQ (simulate_failure guard lives here:
+        #    simulate_failure=true raises immediately, failing this task)
+        - task_key: silver_transform
+          depends_on:
+            - task_key: ingest_bronze
+          notebook_task:
+            notebook_path: ../notebooks/03_silver_quality.ipynb
+          timeout_seconds: 3600
+
+        # 3) DQ gate — fails the job when any silver table's reject rate
+        #    exceeds dq_reject_threshold_pct (blocks scd1 + gold)
+        - task_key: dq_gate
+          depends_on:
+            - task_key: silver_transform
+          notebook_task:
+            notebook_path: ../notebooks/dq_gate.ipynb
+          timeout_seconds: 600
+
+        # 4) SCD1 customer update from change files (change_batch_id empty = latest)
+        - task_key: scd1_customer
+          depends_on:
+            - task_key: dq_gate
+          notebook_task:
+            notebook_path: ../notebooks/04_scd1_customer.ipynb
+            base_parameters:
+              change_batch_id: ${var.batch_id}
+          timeout_seconds: 900
+
+        # 5) Gold build (dim/fact + reconciliation) — runs only after the gate
+        - task_key: gold_build
+          depends_on:
+            - task_key: scd1_customer
+          notebook_task:
+            notebook_path: ../notebooks/05_gold_model.ipynb
+          timeout_seconds: 3600
