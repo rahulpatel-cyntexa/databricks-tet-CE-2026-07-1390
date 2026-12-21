@@ -302,6 +302,21 @@ def retrieve_passages(question: str, k: Optional[int] = None) -> List[Dict[str, 
     )
 
 
+def _retriever_span(question: str):
+    """RETRIEVER span context for MLflow (GenAI groundedness judges require at
+    least one span of type RETRIEVER per trace); no-op if MLflow is unavailable."""
+    try:
+        import contextlib
+
+        import mlflow
+
+        return mlflow.start_span(name="retrieve_passages", span_type="RETRIEVER")
+    except Exception:
+        import contextlib
+
+        return contextlib.nullcontext()
+
+
 def wikipedia_search(query: str, n: int = 2) -> List[Dict[str, str]]:
     """Wikipedia search + REST summaries (external, current public info)."""
     t = CONFIG["web_timeout_s"]
@@ -585,7 +600,13 @@ def knowledge_agent(state: AgentState) -> Dict[str, Any]:
     q = state.get("request", "")
     passages: List[Dict[str, Any]] = []
     try:
-        passages = retrieve_passages(q)
+        with _retriever_span(q) as _span:
+            passages = retrieve_passages(q)
+            try:
+                _span.set_inputs({"question": q, "k": int(CONFIG["k_passages"])})
+                _span.set_outputs(passages)
+            except Exception:
+                pass  # span API unavailable -> plain retrieval still works
         tc.append({"tool": "retrieve_passages",
                    "args": {"index": CONFIG["vs_index"], "k": CONFIG["k_passages"]}})
     except Exception as e:  # noqa: BLE001 - retrieval failure must not crash the agent
