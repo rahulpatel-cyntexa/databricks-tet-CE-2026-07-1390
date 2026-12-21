@@ -1,0 +1,265 @@
+{
+  "space_id": "01f1fd1a1d851395b554ccbb0705158b",
+  "title": "travel_genie_1390",
+  "warehouse_id": "c8f38abe0dac89f5",
+  "create_time": "2026-12-21T08:40:03.144Z",
+  "update_time": "2026-12-21T09:04:37.224Z",
+  "conversation_thread": "01f1fd1e125d1055b1a0e4a9eed023c2",
+  "note": "Export of Genie space travel_genie_1390 (TET CE/2026/07/1390). serialized_space matches the Genie API PATCH payload (version 2 schema): 19 gold data sources, business-rule instructions, 5 example SQL pairs, 5 sample questions.",
+  "serialized_space": {
+    "version": 2,
+    "config": {
+      "sample_questions": [
+        {
+          "id": "00000000000000000000000000001000",
+          "question": [
+            "What was the total Booked Revenue in 2026?"
+          ]
+        },
+        {
+          "id": "00000000000000000000000000001001",
+          "question": [
+            "Break that down by destination. Which destination is highest?"
+          ]
+        },
+        {
+          "id": "00000000000000000000000000001002",
+          "question": [
+            "How much cash has been collected and how much has been refunded to date?"
+          ]
+        },
+        {
+          "id": "00000000000000000000000000001003",
+          "question": [
+            "Who are the top 5 suppliers by contribution?"
+          ]
+        },
+        {
+          "id": "00000000000000000000000000001004",
+          "question": [
+            "How many Confirmed bookings have a travel date in the 30 days after 21 December 2026, and what is their total Outstanding Balance?"
+          ]
+        }
+      ]
+    },
+    "data_sources": {
+      "tables": [
+        {
+          "identifier": "dev.gold.dim_customer",
+          "description": [
+            "SCD Type 1 customer dimension - one row per current customer (silver-accepted customers plus SCD1 change-file updates)"
+          ]
+        },
+        {
+          "identifier": "dev.gold.dim_date",
+          "description": [
+            "Date dimension - complete spine 2025-01-01 to 2027-12-31; date_sk = calendar date as YYYYMMDD integer; facts join via *_date_key = date_sk"
+          ]
+        },
+        {
+          "identifier": "dev.gold.dim_destination",
+          "description": [
+            "Destination dimension with destination_name, destination_type, country and region"
+          ]
+        },
+        {
+          "identifier": "dev.gold.dim_hotel",
+          "description": [
+            "Hotel dimension"
+          ]
+        },
+        {
+          "identifier": "dev.gold.dim_supplier",
+          "description": [
+            "Supplier dimension - all 23 suppliers; LEFT JOIN from here for Supplier Contribution so zero-sale suppliers appear with revenue 0"
+          ]
+        },
+        {
+          "identifier": "dev.gold.fact_booking",
+          "description": [
+            "Booking fact - GRAIN: one row per booking; booking_value = SUM(net_amount) of its accepted lines, INR"
+          ]
+        },
+        {
+          "identifier": "dev.gold.fact_booking_item",
+          "description": [
+            "Booking line fact - GRAIN: one row per booking line; product_type (Room|Package|Activity), product_name, hotel for Room lines only, supplier resolved; net_amount = line value in INR"
+          ]
+        },
+        {
+          "identifier": "dev.gold.fact_payment",
+          "description": [
+            "Payment fact - GRAIN: one row per payment transaction or attempt (Success, Failed, Pending all present; only Success counts as cash)"
+          ]
+        },
+        {
+          "identifier": "dev.gold.fact_review",
+          "description": [
+            "Review fact - GRAIN: one row per review; rating on a 1-5 scale"
+          ]
+        },
+        {
+          "identifier": "dev.gold.kpi_definitions",
+          "description": [
+            "KPI metadata table - kpi_name, formula, grain, filters and status treatment for every KPI"
+          ]
+        },
+        {
+          "identifier": "dev.gold.v_average_booking_value",
+          "description": [
+            "KPI view - Average Booking Value INR = Booked Revenue / count of Confirmed+Completed bookings. One row."
+          ]
+        },
+        {
+          "identifier": "dev.gold.v_average_rating",
+          "description": [
+            "KPI view - Average Rating (1-5) across all accepted reviews with review count. One row."
+          ]
+        },
+        {
+          "identifier": "dev.gold.v_booked_revenue",
+          "description": [
+            "KPI view - Booked Revenue by booking_date: SUM(net_amount) of lines for Confirmed and Completed bookings. One row per booking date."
+          ]
+        },
+        {
+          "identifier": "dev.gold.v_cancellation_rate",
+          "description": [
+            "KPI view - Cancellation Rate = Cancelled bookings / all bookings (0-1). One row."
+          ]
+        },
+        {
+          "identifier": "dev.gold.v_cash_collected",
+          "description": [
+            "KPI view - Cash Collected INR = successful Full/Deposit/Balance payments; Failed and Pending never count. One row."
+          ]
+        },
+        {
+          "identifier": "dev.gold.v_outstanding_balance",
+          "description": [
+            "KPI view - Outstanding Balance INR as at as_of_date 2026-12-21: per Confirmed/Pending booking GREATEST(booking_value - cash collected, 0), summed. One row."
+          ]
+        },
+        {
+          "identifier": "dev.gold.v_refunds_paid",
+          "description": [
+            "KPI view - Refunds Paid INR = successful Refund transactions (stored positive). One row."
+          ]
+        },
+        {
+          "identifier": "dev.gold.v_supplier_contribution",
+          "description": [
+            "KPI view - Supplier Contribution: Booked Revenue per supplier; ALL suppliers incl. zero sales (LEFT JOIN from dim_supplier). One row per supplier."
+          ]
+        },
+        {
+          "identifier": "dev.gold.v_total_bookings",
+          "description": [
+            "KPI view - Total Bookings: count of bookings (all statuses). One row."
+          ]
+        }
+      ]
+    },
+    "instructions": {
+      "text_instructions": [
+        {
+          "id": "00000000000000000000000000000001",
+          "content": [
+            "All monetary amounts are in Indian Rupees (INR). The Gold layer (dev.gold) is the ONLY data source - never reference bronze or silver tables. The as-of date for this workspace is 2026-12-21.Total Bookings = COUNT(*) of ALL bookings in gold.fact_booking across ALL statuses (Completed, Cancelled, Confirmed, Pending).Booked Revenue (INR) = SUM(gold.fact_booking_item.net_amount) for bookings with booking_status IN ('Confirmed','Completed'), attributed to the BOOKING DATE (gold.fact_booking.booking_date) - never to travel_date or payment_date.Cancellation Rate = bookings with status 'Cancelled' divided by all bookings (fraction 0-1).Cash Collected (INR) = SUM(amount) from gold.fact_payment WHERE payment_type IN ('Full','Deposit','Balance') AND payment_status = 'Success'. Failed and Pending payments NEVER count as cash.Refunds Paid (INR) = SUM(amount) from gold.fact_payment WHERE payment_type = 'Refund' AND payment_status = 'Success'. Refund amounts are stored positive.Outstanding Balance (INR) = SUM over Confirmed and Pending bookings of GREATEST(booking_value - cash collected, 0), where cash collected = successful Full/Deposit/Balance payments with payment_date <= 2026-12-21. Floored at 0 per booking.Average Booking Value (INR) = Booked Revenue / COUNT(DISTINCT bookings) restricted to Confirmed and Completed bookings.Average Rating = AVG(gold.fact_review.rating), 1-5 scale, across all accepted reviews.Supplier Contribution = Booked Revenue grouped by supplier. Always include ALL suppliers even with zero sales - use gold.v_supplier_contribution or LEFT JOIN FROM gold.dim_supplier with COALESCE(revenue, 0).Join keys: gold.fact_booking.booking_id = gold.fact_booking_item.booking_id = gold.fact_payment.booking_id; facts join dimensions on *_sk surrogate keys (customer_sk, destination_sk, hotel_sk, supplier_sk); date fields join gold.dim_date ON dim_date.date_sk = <fact>_date_key (a YYYYMMDD integer). gold.dim_date covers 2025-01-01 through 2027-12-31.FAN-OUT WARNING: NEVER join gold.fact_booking directly to gold.fact_payment when summing booking values - one booking has many payments, so booking_value is multiplied per payment and revenue is overstated. Aggregate payments per booking BEFORE joining, or use gold.fact_booking_item for revenue.Prefer the pre-built KPI views in dev.gold (v_total_bookings, v_booked_revenue, v_average_booking_value, v_cancellation_rate, v_cash_collected, v_refunds_paid, v_outstanding_balance, v_average_rating, v_supplier_contribution). Each returns exactly one row, except v_booked_revenue (one row per booking date) and v_supplier_contribution (one row per supplier). KPI formulas are also listed in gold.kpi_definitions."
+          ]
+        }
+      ],
+      "example_question_sqls": [
+        {
+          "id": "00000000000000000000000000002000",
+          "question": [
+            "What was the total Booked Revenue in 2026?"
+          ],
+          "sql": [
+            "SELECT COALESCE(SUM(bi.net_amount), 0) AS booked_revenue_2026_inr\n",
+            "FROM dev.gold.fact_booking_item bi\n",
+            "JOIN dev.gold.fact_booking b ON b.booking_id = bi.booking_id\n",
+            "WHERE b.booking_status IN ('Confirmed', 'Completed')\n",
+            "  AND b.booking_date >= DATE '2026-01-01'\n",
+            "  AND b.booking_date <  DATE '2027-01-01'\n"
+          ]
+        },
+        {
+          "id": "00000000000000000000000000002001",
+          "question": [
+            "Break that down by destination. Which destination is highest?"
+          ],
+          "sql": [
+            "SELECT d.destination_name,\n",
+            "       ROUND(SUM(bi.net_amount), 2) AS booked_revenue_2026_inr\n",
+            "FROM dev.gold.fact_booking_item bi\n",
+            "JOIN dev.gold.fact_booking b ON b.booking_id = bi.booking_id\n",
+            "JOIN dev.gold.dim_destination d ON d.destination_sk = b.destination_sk\n",
+            "WHERE b.booking_status IN ('Confirmed', 'Completed')\n",
+            "  AND b.booking_date >= DATE '2026-01-01'\n",
+            "  AND b.booking_date <  DATE '2027-01-01'\n",
+            "GROUP BY d.destination_name\n",
+            "ORDER BY booked_revenue_2026_inr DESC\n"
+          ]
+        },
+        {
+          "id": "00000000000000000000000000002002",
+          "question": [
+            "How much cash has been collected and how much has been refunded to date?"
+          ],
+          "sql": [
+            "SELECT ROUND(SUM(CASE WHEN p.payment_type IN ('Full', 'Deposit', 'Balance') THEN p.amount ELSE 0 END), 2) AS cash_collected_inr,\n",
+            "       ROUND(SUM(CASE WHEN p.payment_type = 'Refund' THEN p.amount ELSE 0 END), 2) AS refunds_paid_inr\n",
+            "FROM dev.gold.fact_payment p\n",
+            "WHERE p.payment_status = 'Success'\n",
+            "  AND p.payment_date <= DATE '2026-12-21'\n"
+          ]
+        },
+        {
+          "id": "00000000000000000000000000002003",
+          "question": [
+            "Who are the top 5 suppliers by contribution?"
+          ],
+          "sql": [
+            "SELECT bi.supplier_name,\n",
+            "       ROUND(SUM(bi.net_amount), 2) AS booked_revenue_inr,\n",
+            "       ROUND(SUM(bi.net_amount) / SUM(SUM(bi.net_amount)) OVER () * 100, 2) AS pct_of_total\n",
+            "FROM dev.gold.fact_booking_item bi\n",
+            "JOIN dev.gold.fact_booking b ON b.booking_id = bi.booking_id\n",
+            "WHERE b.booking_status IN ('Confirmed', 'Completed')\n",
+            "GROUP BY bi.supplier_name\n",
+            "ORDER BY booked_revenue_inr DESC\n",
+            "LIMIT 5\n"
+          ]
+        },
+        {
+          "id": "00000000000000000000000000002004",
+          "question": [
+            "How many Confirmed bookings have a travel date in the 30 days after 21 December 2026, and what is their total Outstanding Balance?"
+          ],
+          "sql": [
+            "WITH upcoming AS (\n",
+            "    SELECT f.booking_id, f.booking_value\n",
+            "    FROM dev.gold.fact_booking f\n",
+            "    WHERE f.booking_status = 'Confirmed'\n",
+            "      AND f.travel_date >= DATE '2026-12-22'\n",
+            "      AND f.travel_date <= DATE '2027-01-20'\n",
+            "),\n",
+            "cash AS (\n",
+            "    SELECT p.booking_id, SUM(p.amount) AS cash_collected\n",
+            "    FROM dev.gold.fact_payment p\n",
+            "    WHERE p.payment_status = 'Success'\n",
+            "      AND p.payment_type IN ('Full', 'Deposit', 'Balance')\n",
+            "      AND p.payment_date <= DATE '2026-12-21'\n",
+            "    GROUP BY p.booking_id\n",
+            ")\n",
+            "SELECT COUNT(u.booking_id) AS confirmed_bookings,\n",
+            "       ROUND(SUM(GREATEST(u.booking_value - COALESCE(c.cash_collected, 0), 0)), 2) AS outstanding_balance_inr\n",
+            "FROM upcoming u\n",
+            "LEFT JOIN cash c ON c.booking_id = u.booking_id\n"
+          ]
+        }
+      ]
+    }
+  }
+}
