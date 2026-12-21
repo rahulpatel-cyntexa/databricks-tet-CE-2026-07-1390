@@ -1,0 +1,37 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Task 12 — TravelCo Assistant chat app (Databricks Apps + Model Serving)
+# TET exam · Rahul Patel · CE/2026/07/1390
+#
+# App command: Streamlit (per the Databricks Apps Streamlit template).
+#
+# The Model Serving endpoint name is passed as an APP ENVIRONMENT VARIABLE
+# (SERVING_ENDPOINT_NAME) — app.py reads it from os.environ, so no endpoint
+# name is hardcoded in the Python code.
+#
+# The same mechanism supports valueFrom (secret reference) when the value
+# should not sit in plain text, e.g.:
+#     env:
+#       - name: SERVING_ENDPOINT_NAME
+#         valueFrom:
+#           secretKeyRef:
+#             scope: travel_tet
+#             key: serving_endpoint_name
+#
+# No tokens are configured anywhere: the app authenticates with its
+# built-in service principal (Databricks Apps inject OAuth credentials —
+# DATABRICKS_CLIENT_ID / DATABRICKS_CLIENT_SECRET — automatically).
+# ─────────────────────────────────────────────────────────────────────────────
+# No port flag: the Databricks Apps runtime runs commands WITHOUT a shell, so
+# "$PORT" would be passed literally (the first deploy crashed on
+# "'--server.port': '$PORT' is not a valid integer"). The runtime instead
+# sets STREAMLIT_SERVER_PORT (and STREAMLIT_SERVER_ADDRESS=0.0.0.0)
+# automatically for Streamlit apps, so `streamlit run app.py` binds to the
+# correct port with no configuration.
+command:
+  - streamlit
+  - run
+  - app.py
+
+env:
+  - name: SERVING_ENDPOINT_NAME
+    value: travel_tet_assistant

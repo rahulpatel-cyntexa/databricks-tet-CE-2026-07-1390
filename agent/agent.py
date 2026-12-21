@@ -91,9 +91,25 @@ def _w() -> WorkspaceClient:
 
 
 def _spark():
-    from pyspark.sql import SparkSession
+    """Spark session: the attached notebook/job session if one exists, otherwise
+    a REMOTE serverless session via Databricks Connect (Model Serving only allows
+    remote sessions and attaches no cluster, so getOrCreate() alone fails with
+    'Cluster id or serverless are required but were not specified')."""
+    try:
+        from databricks.connect import DatabricksSession
 
-    return SparkSession.builder.getOrCreate()
+        try:
+            # notebooks/jobs: returns the existing default attached session
+            return DatabricksSession.builder.getOrCreate()
+        except Exception:
+            # Model Serving: no attached cluster -> explicit serverless remote
+            # session; auth resolves via the auto-provisioned model-dependency
+            # OAuth token (resources declared in mlflow.pyfunc.log_model)
+            return DatabricksSession.builder.serverless().getOrCreate()
+    except Exception:
+        from pyspark.sql import SparkSession
+
+        return SparkSession.builder.getOrCreate()
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +296,173 @@ def get_payment_summary_fn(booking_id: int) -> List[Dict[str, Any]]:
     )
 
 
+def _scalar_fn(sql: str) -> Dict[str, Any]:
+    """Call a scalar UC function returning VARIANT; returns its parsed payload."""
+    raw = _spark().sql(f"SELECT to_json({sql}) AS v").collect()[0]["v"]
+    try:
+        out = json.loads(raw) if raw else {}
+    except (json.JSONDecodeError, TypeError):
+        return {}
+    if isinstance(out, dict) and isinstance(out.get("data"), dict):
+        return out["data"]
+    return out if isinstance(out, dict) else {}
+
+
+def get_booking_summary_fn(customer_id: int, booking_id: int) -> Dict[str, Any]:
+    """Task 10 UC scalar function - full booking header + LINES (rate types, nights)."""
+    return _scalar_fn(
+        f"{CONFIG['catalog']}.{CONFIG['ai_schema']}.get_booking_summary("
+        f"{int(booking_id)}, {int(customer_id)})"
+    )
+
+
+def get_line_service_dates_fn(booking_id: int) -> List[Dict[str, Any]]:
+    """Per-line service dates (gold fact_booking_item; read-only, G3-validated)."""
+    sql = (
+        f"SELECT booking_item_id, product_type, product_name, service_start_date, "
+        f"nights, rate_type, net_amount "
+        f"FROM {CONFIG['catalog']}.{CONFIG['gold_schema']}.fact_booking_item "
+        f"WHERE booking_id = {int(booking_id)}"
+    )
+    ok, reason = validate_readonly_gold_sql(sql)
+    if not ok:
+        return []
+    return [r.asDict() for r in _spark().sql(sql).collect()]
+
+
+def _cancel_date_from_request(request: str):
+    """Parse 'cancel on 21 December 2026' from the request; None when absent."""
+    from datetime import datetime
+
+    m = _CANCEL_ON_RE.search(request or "")
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%d %B %Y").date()
+    except ValueError:
+        return None
+
+
+def estimate_cancellation_charge(lines, cancel_on, travel_date):
+    """ESTIMATED cancellation charge per line (POL-CXL-004 §2-§6 tiers, Task 8 corpus).
+
+    Room (§3): Refundable more than 72h before check-in -> no charge; within 72h ->
+    first night (net/nights); Non-Refundable -> 100%. Package (§4): >=30d -> 20%,
+    15-29d -> 50%, 7-14d -> 75%, <7d -> 100% charge. Activity (§5): >=48h -> no
+    charge, otherwise 100%. Notice (§2) is measured to the component's service
+    date (check-in for rooms, start date for packages/activities).
+    Returns (total_charge, per_line_details).
+    """
+    from datetime import date, datetime
+
+    def _d(v):
+        if isinstance(v, date):
+            return v
+        if not isinstance(v, str) or not v.strip():
+            return None
+        s = v.strip()
+        for cand in (s[:10], s):
+            for fmt in ("%Y-%m-%d", "%d %B %Y"):
+                try:
+                    return datetime.strptime(cand, fmt).date()
+                except ValueError:
+                    continue
+        return None
+
+    tv = _d(travel_date)
+    if cancel_on is None:
+        cancel_on = _d(CONFIG.get("as_of"))
+    details: List[Dict[str, Any]] = []
+    total = 0.0
+    for ln in lines or []:
+        ptype = str(ln.get("product_type") or "").lower()
+        rate = str(ln.get("rate_type") or "").lower()
+        net = float(ln.get("net_amount") or 0.0)
+        svc = _d(ln.get("service_start_date")) or tv
+        if svc is None or cancel_on is None:
+            details.append({"line": ln.get("product_name"), "type": ptype,
+                            "estimated_charge": None,
+                            "rule": "service date unknown - charge not estimated"})
+            continue
+        days = (svc - cancel_on).days
+        hours = days * 24
+        if ptype == "room":
+            if rate.startswith("non"):
+                charge, rule = net, ("Non-Refundable rate: 100% of room line value "
+                                    "(POL-CXL-004 §3)")
+            elif hours > 72:
+                charge, rule = 0.0, ("Refundable rate cancelled more than 72 hours "
+                                    "before check-in: no charge (POL-CXL-004 §3)")
+            else:
+                nights = int(ln.get("nights") or 1)
+                charge, rule = net / nights, ("Refundable rate cancelled 72 hours or "
+                                              "less before check-in: first night "
+                                              "(POL-CXL-004 §3)")
+        elif ptype == "package":
+            if days >= 30:
+                pct, rule = 20, "30 days or more notice: 20% charge (POL-CXL-004 §4)"
+            elif days >= 15:
+                pct, rule = 50, "15-29 days notice: 50% charge (POL-CXL-004 §4)"
+            elif days >= 7:
+                pct, rule = 75, "7-14 days notice: 75% charge (POL-CXL-004 §4)"
+            else:
+                pct, rule = 100, "less than 7 days notice: 100% charge (POL-CXL-004 §4)"
+            charge = net * pct / 100.0
+        elif ptype == "activity":
+            if hours >= 48:
+                charge, rule = 0.0, ("cancelled at least 48 hours before the activity: "
+                                     "fully refundable (POL-CXL-004 §5)")
+            else:
+                charge, rule = net, ("cancelled less than 48 hours before the "
+                                    "activity: non-refundable (POL-CXL-004 §5)")
+        else:
+            charge, rule = 0.0, "unknown product type - not estimated"
+        total += charge
+        details.append({"line": ln.get("product_name"), "type": ptype,
+                        "rate_type": ln.get("rate_type"),
+                        "net_amount": net, "service_date": str(svc),
+                        "notice_days": days, "estimated_charge": round(charge, 2),
+                        "rule": rule})
+    return round(total, 2), details
+
+
+def gold_alternatives_fn() -> List[Dict[str, Any]]:
+    """Alternative destinations from gold: review ratings, hotels, packages
+    (read-only gold SQL, G3-validated; ordered by average destination rating)."""
+    g = f"{CONFIG['catalog']}.{CONFIG['gold_schema']}"
+    # no CTEs: every FROM/JOIN reference must stay a fully-qualified gold table
+    # (the G3 gold-only guardrail blocks bare CTE names)
+    sql = f"""
+        SELECT d.destination_name, dr.avg_rating, dr.review_count,
+               dh.hotel_count, dh.avg_hotel_stars,
+               dp.package_count, dp.avg_package_value
+        FROM {g}.dim_destination d
+        LEFT JOIN (SELECT destination_sk, ROUND(AVG(rating), 2) AS avg_rating,
+                          COUNT(*) AS review_count
+                   FROM {g}.fact_review GROUP BY destination_sk) dr
+               ON dr.destination_sk = d.destination_sk
+        LEFT JOIN (SELECT d2.destination_sk, COUNT(*) AS hotel_count,
+                          ROUND(AVG(h.star_rating), 1) AS avg_hotel_stars
+                   FROM {g}.dim_hotel h
+                   JOIN {g}.dim_destination d2 ON d2.destination_id = h.destination_id
+                   GROUP BY d2.destination_sk) dh
+               ON dh.destination_sk = d.destination_sk
+        LEFT JOIN (SELECT d3.destination_sk, COUNT(DISTINCT bi.product_name) AS package_count,
+                          ROUND(AVG(bi.net_amount), 0) AS avg_package_value
+                   FROM {g}.fact_booking_item bi
+                   JOIN {g}.fact_booking fb ON fb.booking_id = bi.booking_id
+                   JOIN {g}.dim_destination d3 ON d3.destination_sk = fb.destination_sk
+                   WHERE bi.product_type = 'Package'
+                   GROUP BY d3.destination_sk) dp
+               ON dp.destination_sk = d.destination_sk
+        ORDER BY dr.avg_rating DESC
+    """
+    ok, reason = validate_readonly_gold_sql(sql)
+    if not ok:
+        return [{"error": reason}]
+    return [r.asDict() for r in _spark().sql(sql).collect()]
+
+
 _DOC_PRECEDENCE = {"policy": 0, "guideline": 1, "faq": 2}
 
 
@@ -318,40 +501,50 @@ def _retriever_span(question: str):
 
 
 def wikipedia_search(query: str, n: int = 2) -> List[Dict[str, str]]:
-    """Wikipedia search + REST summaries (external, current public info)."""
+    """Wikipedia search + REST summaries (external, current public info).
+    The MediaWiki search API occasionally returns zero hits for long natural
+    queries; retry once with the first three words before giving up."""
     t = CONFIG["web_timeout_s"]
-    r = requests.get(
-        "https://en.wikipedia.org/w/api.php",
-        params={
-            "action": "query", "list": "search", "srsearch": query,
-            "srlimit": n, "format": "json",
-        },
-        headers={"User-Agent": "TravelCo-agent/1.0 (Task 11 research tool)"},
-        timeout=t,
-    )
-    r.raise_for_status()
+    ua = {"User-Agent": "TravelCo-agent/1.0 (Task 11 research tool)"}
     out: List[Dict[str, str]] = []
-    for hit in r.json().get("query", {}).get("search", [])[:n]:
-        title = hit["title"]
-        summary = hit.get("snippet", "")
+    for srsearch in (query, " ".join((query or "").split()[:3])):
         try:
-            s = requests.get(
-                f"https://en.wikipedia.org/api/rest_v1/page/summary/"
-                f"{title.replace(' ', '_')}",
-                headers={"User-Agent": "TravelCo-agent/1.0 (Task 11 research tool)"},
+            r = requests.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query", "list": "search", "srsearch": srsearch,
+                    "srlimit": n, "format": "json",
+                },
+                headers=ua,
                 timeout=t,
             )
-            if s.ok:
-                summary = s.json().get("extract", summary)
+            r.raise_for_status()
+            hits = r.json().get("query", {}).get("search", [])[:n]
         except Exception:
-            pass
-        out.append(
-            {
-                "title": title,
-                "url": "https://en.wikipedia.org/wiki/" + title.replace(" ", "_"),
-                "summary": re.sub(r"<[^>]+>", "", summary)[:400],
-            }
-        )
+            hits = []
+        for hit in hits:
+            title = hit["title"]
+            summary = hit.get("snippet", "")
+            try:
+                s = requests.get(
+                    f"https://en.wikipedia.org/api/rest_v1/page/summary/"
+                    f"{title.replace(' ', '_')}",
+                    headers=ua,
+                    timeout=t,
+                )
+                if s.ok:
+                    summary = s.json().get("extract", summary)
+            except Exception:
+                pass
+            out.append(
+                {
+                    "title": title,
+                    "url": "https://en.wikipedia.org/wiki/" + title.replace(" ", "_"),
+                    "summary": re.sub(r"<[^>]+>", "", summary)[:400],
+                }
+            )
+        if out:
+            break  # first attempt produced hits -> no retry needed
     return out
 
 
@@ -434,6 +627,11 @@ _EXTERNAL_RE = re.compile(
     r"\b(current|latest|news|weather|visa|today|this month|anything new|external)\b",
     re.IGNORECASE)
 _CONFIRM_RE = re.compile(r"\b(yes|yeah|confirm|confirmed|approved)\b", re.IGNORECASE)
+_ALTERNATIVE_RE = re.compile(
+    r"\b(alternativ\w*|suggest|recommend\w*|other (?:destinations?|packages?|hotels?|options?)|"
+    r"instead of)\b", re.IGNORECASE)
+_CANCEL_ON_RE = re.compile(
+    r"cancell?\w*\s*(?:it\s*)?on\s+(\d{1,2}\s+[A-Za-z]+\s+\d{4})", re.IGNORECASE)
 
 
 def _extract_ids(text: str) -> Dict[str, Optional[int]]:
@@ -491,6 +689,10 @@ def supervisor(state: AgentState) -> Dict[str, Any]:
         plan.extend(rule.get("agents", []))
         if intent == "multi_step" and _EXTERNAL_RE.search(req):
             plan.append("research_agent")  # external signal present -> include research
+    if _ALTERNATIVE_RE.search(req):
+        # alternatives should combine internal guidelines + gold data + CURRENT public
+        # info (GLD-001 checklist item 4) -> include the research agent
+        plan.append("research_agent")
     plan = list(dict.fromkeys(plan))  # dedupe, preserve order
     print(f"[supervisor] intents={intents} ids={ids} plan={plan}")
     return {"detected_intents": intents, "plan": plan}
@@ -545,6 +747,33 @@ def analytics_agent(state: AgentState) -> Dict[str, Any]:
                "args": {"booking_id": ids["booking_id"]}})
     payment_rows = get_payment_summary_fn(ids["booking_id"])
 
+    # booking LINES (rate types, nights, net amounts) via the UC scalar function,
+    # with per-line service dates from gold (read-only, G3-validated).
+    tc.append({"tool": "dev.ai.get_booking_summary",
+               "args": {"booking_id": ids["booking_id"],
+                        "customer_id": ids["customer_id"]}})
+    summary_payload = get_booking_summary_fn(ids["customer_id"], ids["booking_id"])
+    _svc = {r["booking_item_id"]: r
+            for r in get_line_service_dates_fn(ids["booking_id"])}
+    if _svc:
+        tc.append({"tool": "gold_sql_tool",
+                   "args": {"table": f"{CONFIG['catalog']}.{CONFIG['gold_schema']}."
+                                     f"fact_booking_item",
+                            "filter": f"booking_id = {ids['booking_id']} "
+                                      f"(per-line service dates)"}})
+    lines_detail: List[Dict[str, Any]] = []
+    for ln in summary_payload.get("lines") or []:
+        row = dict(ln)
+        svc = _svc.get(ln.get("booking_item_id")) or {}
+        row["service_start_date"] = (str(svc["service_start_date"])
+                                      if svc.get("service_start_date") else None)
+        lines_detail.append(row)
+    ev.append(_evidence(
+        "internal_data",
+        "dev.ai.get_booking_summary (UC function) + service dates from "
+        f"{CONFIG['catalog']}.{CONFIG['gold_schema']}.fact_booking_item",
+        {"booking_lines": lines_detail}))
+
     cash = sum(float(p["amount"]) for p in payment_rows
                if p["payment_status"] == "Success"
                and p["payment_type"] in ("Full", "Deposit", "Balance"))
@@ -586,6 +815,53 @@ def analytics_agent(state: AgentState) -> Dict[str, Any]:
         out["evidence"] = ev
         print("[analytics_agent] destructive action detected -> impact prepared, "
               "awaiting confirmation (G5)")
+
+        # Estimated cancellation charge & refund - per-line application of the
+        # formal policy tiers (POL-CXL-004 §2-§6) to the booking facts; refund per
+        # POL-RFD-002 §2 (collected - charge, minimum zero). CLEARLY AN ESTIMATE.
+        cancel_on = _cancel_date_from_request(state.get("request", ""))
+        charge_total, charge_detail = estimate_cancellation_charge(
+            lines_detail, cancel_on, b.get("travel_date"))
+        est_refund = round(max(cash - charge_total, 0.0), 2)
+        ev.append(_evidence(
+            "internal_data",
+            "estimated cancellation charge & refund (booking facts + POL-CXL-004 "
+            "§2-§6 tiers + POL-RFD-002 §2; ESTIMATE only, not a final figure)",
+            {"cancel_on": str(cancel_on),
+             "estimated_cancellation_charge": charge_total,
+             "estimated_refund": est_refund, "per_line": charge_detail,
+             "note": ("ESTIMATE only - the final charge is confirmed by the service "
+                      "team at cancellation; refund = successfully collected "
+                      "payments minus the estimated charge, never less than zero.")}))
+        out["evidence"] = ev
+        print(f"[analytics_agent] ESTIMATE charge={charge_total} "
+              f"refund={est_refund} (cancel_on={cancel_on})")
+
+    # Alternatives request -> suggest options from gold (ratings, hotels, packages)
+    if _ALTERNATIVE_RE.search(state.get("request", "")):
+        alt_rows = gold_alternatives_fn()
+        tc.append({"tool": "gold_sql_tool",
+                   "args": {"query": "destination alternatives: ratings, hotels, "
+                                     "packages (dim_destination + dim_hotel + "
+                                     "fact_review + fact_booking_item, read-only)"}})
+        alt_txt = "; ".join(
+            f"{r['destination_name']} rating={r['avg_rating']} "
+            f"({r['review_count']} reviews), {r['hotel_count']} hotels "
+            f"avg {r['avg_hotel_stars']} stars, {r['package_count']} packages "
+            f"avg INR {r['avg_package_value']}"
+            for r in alt_rows if "error" not in r)[:650]
+        ev.append(_evidence(
+            "internal_data",
+            f"{CONFIG['catalog']}.{CONFIG['gold_schema']} alternative options "
+            "(destinations with review ratings, hotels, packages - read-only gold "
+            "SQL tool)",
+            f"current destination {b.get('destination_name')}; gold alternatives "
+            f"(rating, hotels, packages): {alt_txt}"))
+        out["evidence"] = ev
+        out["tool_calls"] = tc
+        print(f"[analytics_agent] {len(alt_rows)} alternative destination options "
+              "pulled from gold")
+
     return out
 
 
@@ -611,6 +887,31 @@ def knowledge_agent(state: AgentState) -> Dict[str, Any]:
                    "args": {"index": CONFIG["vs_index"], "k": CONFIG["k_passages"]}})
     except Exception as e:  # noqa: BLE001 - retrieval failure must not crash the agent
         errs.append({"type": "rag_unavailable", "detail": mask_pii(str(e))})
+    # Cancellation/refund/change requests need the APPLICABLE rules per booking
+    # line (charges by rate type, refund timeline) AND the FAQ-vs-policy conflict:
+    # targeted follow-up retrievals so those specific passages are retrieved too.
+    if any(i in state.get("detected_intents", [])
+           for i in ("cancel_booking", "refund_request", "change_booking",
+                     "multi_step")):
+        for tq in (
+            "hotel room cancellation charge refundable non-refundable rate first "
+            "night 72 hours check-in package activity cancellation",
+            "refund timeline initiated business days cards UPI wallets customer FAQ "
+            "cancel hotel free of charge 48 hours",
+        ):
+            try:
+                more = retrieve_passages(tq)
+                tc.append({"tool": "retrieve_passages",
+                           "args": {"index": CONFIG["vs_index"],
+                                    "targeted_query": tq[:60]}})
+                seen = {p.get("chunk_id") for p in passages}
+                passages += [p for p in more if p.get("chunk_id") not in seen]
+            except Exception as e:  # noqa: BLE001
+                errs.append({"type": "rag_unavailable", "detail": mask_pii(str(e))})
+        passages = sorted(
+            passages,
+            key=lambda d: (_DOC_PRECEDENCE.get(str(d.get("doc_type", "")).lower(), 3),
+                           str(d.get("chunk_id", ""))))
     for p in passages:
         page = f", p.{p.get('page_number')}" if p.get("page_number") else ""
         ev.append(_evidence(
@@ -640,12 +941,30 @@ def _external_query(request: str) -> str:
     return q or (request or "")
 
 
+def _research_query(state: AgentState) -> str:
+    """Research query: the external-info clause, or - for alternative-destination
+    requests - a current-info query about alternatives to the booking destination
+    (GLD-001 checklist item 4: use current public information and cite the source)."""
+    req = state.get("request", "") or ""
+    q = _external_query(req)
+    if not _EXTERNAL_RE.search(req) and _ALTERNATIVE_RE.search(req):
+        dest = None
+        m = re.search(r'"destination(?:_name)?":\s*"([^"]+?)"',
+                      json.dumps(state.get("evidence", []), default=str))
+        if m:
+            dest = m.group(1)
+        q = ((f"{dest} tourism travel guide weather events"
+              if dest else "alternative travel destinations packages tourism")
+             + " current information")
+    return q
+
+
 @traced
 def research_agent(state: AgentState) -> Dict[str, Any]:
     ev = list(state.get("evidence", []))
     tc = list(state.get("tool_calls", []))
     errs = list(state.get("errors", []))
-    q = _external_query(state.get("request", ""))
+    q = _research_query(state)
     wiki: List[Dict[str, str]] = []
     web: List[Dict[str, str]] = []
     try:
@@ -660,9 +979,12 @@ def research_agent(state: AgentState) -> Dict[str, Any]:
         errs.append({"type": "web_search_unavailable", "detail": mask_pii(str(e))})
     for r in wiki:
         ev.append(_evidence("external_research",
-                            f"Wikipedia - {r['title']} ({r['url']})", r["summary"]))
+                            f"Wikipedia - {r['title']} ({r['url']}, "
+                            f"accessed {CONFIG['as_of']})", r["summary"]))
     for r in web:
-        ev.append(_evidence("external_research", f"Web - {r['url']}", r["summary"]))
+        ev.append(_evidence("external_research",
+                            f"Web - {r['url']} (accessed {CONFIG['as_of']})",
+                            r["summary"]))
     print(f"[research_agent] wiki={len(wiki)} web={len(web)} results (external info only)")
     return {"evidence": ev, "tool_calls": tc, "errors": errs,
             "plan": _pop_self(state, "research_agent")}
@@ -768,6 +1090,23 @@ def synthesize_response(state: AgentState) -> Dict[str, Any]:
     else:
         lines.append("* No relevant internal policy passages were available for this request.")
 
+    # FAQ-vs-formal-policy conflict made explicit when both sides were retrieved
+    # (resolution follows the policies' own document-precedence clause).
+    faq_48 = next((e for e in by_tag["internal_policy"]
+                   if "faq" in str(e.get("source", "")).lower()
+                   and "48" in str(e.get("content", ""))), None)
+    pol_72 = next((e for e in by_tag["internal_policy"]
+                   if "faq" not in str(e.get("source", "")).lower()
+                   and "72" in str(e.get("content", ""))), None)
+    if faq_48 and pol_72:
+        lines.append(
+            "* Conflict note (FAQ vs formal policy, resolved by precedence): the "
+            "Customer FAQ says rooms can be cancelled free of charge up to 48 hours "
+            "before check-in, while the formal Cancellation & Change Policy "
+            "(POL-CXL-004 §3) charges the first night for a Refundable room "
+            "cancelled 72 hours or less before check-in. Per the document-precedence "
+            "clause the FORMAL POLICY prevails, so the estimated charge above "
+            "follows the formal policy, not the FAQ.")
     lines.append("")
     lines.append("## External research")
     if by_tag["external_research"]:

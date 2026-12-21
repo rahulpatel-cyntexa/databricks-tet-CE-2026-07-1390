@@ -1,0 +1,6 @@
+# Task 12 — Databricks App runtime dependencies.
+# databricks-sdk provides WorkspaceClient — the app's built-in service-principal
+#   authentication (no personal access tokens in code).
+# streamlit is the chat UI framework launched by the app.yaml command.
+streamlit>=1.32
+databricks-sdk>=0.38
